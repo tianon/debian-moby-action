@@ -20,9 +20,12 @@ jobs:
       matrix:
         os:
           # https://github.com/actions/runner-images#available-images
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
           - ubuntu-24.04
+          - ubuntu-24.04-arm
           - ubuntu-22.04
-          - ubuntu-20.04
+          - ubuntu-22.04-arm
     name: Test ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     steps:

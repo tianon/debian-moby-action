@@ -4,18 +4,39 @@ runs:
   using: 'composite'
   steps:
     - run: |
-        # this assmues Ubuntu, and maps that to a rough corresponding Debian release to install packages from
-        debian="$(< /etc/debian_version)"
-        [[ "$debian" == */sid ]]
-        debian="${debian%/sid}" # "bookworm", etc.
+        # this assumes Ubuntu, and maps that to a rough corresponding Debian release to install packages from
+        # (Ubuntu's /etc/debian_version only names whatever Debian "testing" was at the time, which is not a safe guess once Debian has moved on: 24.04 says "trixie", but the trixie builds need newer libraries than 24.04 has)
+        . /etc/os-release
+        case "${VERSION_CODENAME:-}" in
+          focal) debian=bullseye ;;
+          jammy | noble) debian=bookworm ;;
+          resolute) debian=trixie ;;
+          *)
+            debian="$(< /etc/debian_version)"
+            [[ "$debian" == */sid ]]
+            debian="${debian%/sid}" # "bookworm", etc.
+            ;;
+        esac
         sudo wget -O /etc/apt/sources.list.d/tianon-moby.sources "https://apt.tianon.xyz/moby/dists/$debian/tianon-moby.sources" # https://apt.tianon.xyz/moby/
         sudo tee /etc/apt/preferences.d/tianon.pref <<-'EOPIN'
         Package: *
         Pin: release o=Tianon
         Pin-Priority: 999
         EOPIN
-        sudo apt-get update
-        sudo apt-get install -y --purge --auto-remove moby-cli moby-cli-plugin-buildx moby-engine
+
+        moby-install() {
+          # moby-containerd is only a "Recommends" of moby-engine, and newer apt (26.04) will not remove Docker's containerd.io to satisfy a Recommends, so name it explicitly
+          sudo apt-get install -y --purge moby-cli moby-cli-plugin-buildx moby-containerd moby-engine
+        }
+
+        # only refresh the source we just added; a full "apt-get update" re-downloads and re-indexes every Ubuntu/Microsoft/etc source on the runner image, and everything our packages depend on is already installed there
+        sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/tianon-moby.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+        if ! moby-install; then
+          # something we depend on is missing or out of date, so fall back to the slow, thorough path
+          sudo apt-get update
+          moby-install
+        fi
+
         sudo systemctl enable --now docker.service
         docker version
       shell: 'bash -Eeuo pipefail -x {0}'
