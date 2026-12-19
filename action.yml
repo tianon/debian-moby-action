@@ -4,6 +4,11 @@ runs:
   using: 'composite'
   steps:
     - run: |
+        # on a fresh VM the first read of apt's lists and of dpkg's database comes cold off the disk and takes seconds, and the install blocks on both: apt rebuilds its cache from the lists when it starts, and dpkg reads its database before it unpacks anything
+        # so read them now, in the background and in parallel, while the network-bound steps run (nothing waits for this, and it only reads)
+        { find /var/lib/apt/lists -maxdepth 1 -type f -print0 | xargs -0 -r -P4 -n8 cat; } > /dev/null 2>&1 &
+        { cat /var/lib/dpkg/status; find /var/lib/dpkg/info -name '*.list' -print0 | xargs -0 -r -P4 -n200 cat; } > /dev/null 2>&1 &
+
         # this assumes Ubuntu, and maps that to a rough corresponding Debian release to install packages from
         # (Ubuntu's /etc/debian_version only names whatever Debian "testing" was at the time, which is not a safe guess once Debian has moved on: 24.04 says "trixie", but the trixie builds need newer libraries than 24.04 has)
         . /etc/os-release
@@ -24,19 +29,37 @@ runs:
         Pin-Priority: 999
         EOPIN
 
+        # apt runs hooks after every "apt-get update" (update-notifier's apt-check, command-not-found, appstream, PackageKit, ...) and after every dpkg run (needrestart, which restarts services behind our back), which a CI runner has no use for
+        # on a fresh VM the update hooks read a lot of cold files: up to 20s on the first call
+        # so give our apt calls a config that clears those hook lists (the rest of apt's configuration still applies)
+        nohooks="$(mktemp -p "${RUNNER_TEMP:-/tmp}")" # RUNNER_TEMP is wiped by the runner, so nothing is left behind even if this step fails
+        printf '#clear APT::Update::Pre-Invoke;\n#clear APT::Update::Post-Invoke-Success;\n#clear DPkg::Post-Invoke;\n' > "$nohooks"
+
         moby-install() {
           # moby-containerd is only a "Recommends" of moby-engine, and newer apt (26.04) will not remove Docker's containerd.io to satisfy a Recommends, so name it explicitly
-          sudo apt-get install -y --purge moby-cli moby-cli-plugin-buildx moby-containerd moby-engine
+          sudo apt-get -c "$nohooks" install -y --purge moby-cli moby-cli-plugin-buildx moby-containerd moby-engine
         }
 
         # only refresh the source we just added; a full "apt-get update" re-downloads and re-indexes every Ubuntu/Microsoft/etc source on the runner image, and everything our packages depend on is already installed there
-        sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/tianon-moby.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+        sudo apt-get -c "$nohooks" update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/tianon-moby.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+
+        # stop the daemons that are there now (Docker's own, on the runners) and leave them disabled for the whole install: maintainer scripts never start a disabled unit
+        # dpkg configures moby-engine before moby-containerd (only a "Recommends"), and the engine's postinst would otherwise start dockerd, which then waits 60s for a containerd that is not up yet (22.04)
+        # nothing is left running from the old engine either, and a daemon that is not there at all (no Docker on this machine) is not an error
+        sudo systemctl disable --now docker.service docker.socket containerd.service || :
+
         if ! moby-install; then
           # something we depend on is missing or out of date, so fall back to the slow, thorough path
-          sudo apt-get update
+          sudo apt-get -c "$nohooks" update
           moby-install
         fi
+        rm -f "$nohooks"
 
+        # now enable and start them again, in order (they are stopped, so this is a plain start)
+        sudo systemctl enable --now containerd.service
         sudo systemctl enable --now docker.service
-        docker version
+
+        # the post-condition: the CLI and the engine that answers are both ours, and not the Docker that the runner image ships (which would answer every other command just fine)
+        # one invocation, which shows everything and fails if either platform is wrong
+        docker version --format '{{ json . }}' | jq --exit-status '., ([.Client, .Server | .Platform.Name | contains("tianon")] | all)'
       shell: 'bash -Eeuo pipefail -x {0}'

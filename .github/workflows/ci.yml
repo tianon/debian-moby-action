@@ -26,11 +26,12 @@ jobs:
           - ubuntu-24.04-arm
           - ubuntu-22.04
           - ubuntu-22.04-arm
+      fail-fast: false
     name: Test ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
-      - uses: tianon/actions/checkout/composite@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
-      - uses: ./
+      - uses: $/
       - run: |
           docker version
           sudo ctr version
